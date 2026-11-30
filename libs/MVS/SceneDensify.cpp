@@ -628,8 +628,9 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 	#ifdef _USE_METAL
 	if (pmMetal) {
 		// EstimateDepthMap is reentrant: the dense phase may run it on 2 workers
-		pmMetal->EstimateDepthMap(arrDepthData[idxImage]);
-		return true;
+		if (pmMetal->EstimateDepthMap(arrDepthData[idxImage]))
+			return true;
+		VERBOSE("warning: Metal depth-map estimation failed for image %3u, falling back to CPU", idxImage);
 	}
 	#endif // _USE_METAL
 
@@ -1844,7 +1845,8 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 
 	#ifdef _USE_METAL
 	// initialize Metal (Apple Silicon); OPENMVS_DISABLE_METAL=1 forces the CPU path
-	if (!getenv("OPENMVS_DISABLE_METAL") && data.nFusionMode >= 0) {
+	const char* disableMetal = getenv("OPENMVS_DISABLE_METAL");
+	if ((!disableMetal || !disableMetal[0] || strcmp(disableMetal, "0") == 0) && data.nFusionMode >= 0) {
 		data.depthMaps.pmMetal = new METAL::PatchMatch();
 		if (!data.depthMaps.pmMetal->IsValid())
 			data.depthMaps.pmMetal.Release();

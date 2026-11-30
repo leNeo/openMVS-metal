@@ -38,6 +38,8 @@ LIST(REMOVE_ITEM LIBRARY_FILES_C "${PATH_PythonWrapper_cpp}")
 # Metal backend (Apple Silicon): the .mm is not matched by the *.cpp glob; embed
 # the MSL kernels (single source of truth) into a header generated at configure time.
 if(_USE_METAL)
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+		"${CMAKE_CURRENT_SOURCE_DIR}/PatchMatchMetal.metal")
 	file(READ "${CMAKE_CURRENT_SOURCE_DIR}/PatchMatchMetal.metal" _PATCHMATCH_MSL_SRC)
 	file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/PatchMatchMetal_msl.h"
 "// AUTO-GENERATED at configure time from PatchMatchMetal.metal -- do not edit.

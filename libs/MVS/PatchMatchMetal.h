@@ -43,7 +43,7 @@ public:
 	void Init(bool bGeomConsistency);
 	void Release();
 
-	void EstimateDepthMap(DepthData&);
+	bool EstimateDepthMap(DepthData&);
 
 	Params params;
 
