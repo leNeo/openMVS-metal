@@ -17,6 +17,8 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <simd/simd.h>
+#include <chrono>
+#include <mutex>
 #include "PatchMatchMetal_msl.h"
 
 #define METAL_MAX_VIEWS 32   // must match MAX_VIEWS in the shader
@@ -39,6 +41,8 @@ struct PatchMatch::Impl {
 	id<MTLComputePipelineState> psInitG = nil, psBlackG = nil, psRedG = nil;                    // GEOM=true
 	id<MTLTexture> dummyDepth = nil;   // 1x1 zero, stands in for neighbors without a depth-map
 	bool valid = false;
+	mutable std::mutex statsMutex;
+	PatchMatch::Stats stats;
 };
 
 static id<MTLComputePipelineState> MakePipe(id<MTLDevice> dev, id<MTLLibrary> lib,
@@ -46,8 +50,19 @@ static id<MTLComputePipelineState> MakePipe(id<MTLDevice> dev, id<MTLLibrary> li
 	NSError* e = nil;
 	id<MTLFunction> fn = fc ? [lib newFunctionWithName:name constantValues:fc error:&e]
 	                        : [lib newFunctionWithName:name];
-	if (!fn) return nil;
-	return [dev newComputePipelineStateWithFunction:fn error:&e];
+	if (!fn) {
+		VERBOSE("error: Metal kernel '%s' lookup failed: %s",
+			name.UTF8String,
+			e ? e.localizedDescription.UTF8String : "function not found");
+		return nil;
+	}
+	id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&e];
+	if (!ps) {
+		VERBOSE("error: Metal pipeline '%s' creation failed: %s",
+			name.UTF8String,
+			e ? e.localizedDescription.UTF8String : "unknown error");
+	}
+	return ps;
 }
 
 static MTLSize MakeThreadgroup(id<MTLComputePipelineState> ps) {
@@ -142,6 +157,22 @@ void PatchMatch::Init(bool bGeomConsistency)
 // while device/queue/pipelines live for the whole PatchMatch object lifetime.
 void PatchMatch::Release() {}
 
+void PatchMatch::ResetStats()
+{
+	if (!impl)
+		return;
+	std::lock_guard<std::mutex> lock(impl->statsMutex);
+	impl->stats = Stats{};
+}
+
+PatchMatch::Stats PatchMatch::GetStats() const
+{
+	if (!impl)
+		return Stats{};
+	std::lock_guard<std::mutex> lock(impl->statsMutex);
+	return impl->stats;
+}
+
 static MtlCamera ConvertCamera(const Camera& cam, int cols, int rows)
 {
 	MtlCamera mc;
@@ -156,8 +187,20 @@ static MtlCamera ConvertCamera(const Camera& cam, int cols, int rows)
 
 bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 {
-	if (!IsValid())
+	auto recordFailure = [&](const char* msg) {
+		if (!impl)
+			return;
+		std::lock_guard<std::mutex> lock(impl->statsMutex);
+		++impl->stats.nFallbacks;
+		if (impl->stats.strFirstError.empty())
+			impl->stats.strFirstError = msg ? msg : "unknown Metal error";
+	};
+
+	if (!IsValid()) {
+		recordFailure("Metal backend not initialized");
 		return false;
+	}
+	const auto tEstimateStart = std::chrono::steady_clock::now();
 	TD_TIMER_STARTD();
 	ASSERT(depthData.images.size() > 1);
 
@@ -169,6 +212,7 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 	const unsigned totalScaleNumber(geom ? 0u : OPTDENSE::nSubResolutionLevels);
 	DepthMap lowResDepthMap;
 	NormalMap lowResNormalMap;
+	double gpuTimeMs = 0.0;
 	// the shader's texture arrays hold METAL_MAX_VIEWS entries (reference + neighbors);
 	// clamp so a user-configured OPTDENSE::nMaxViews beyond the cap cannot overflow the
 	// texture bindings or index past the shader arrays (CUDA guards the same cap with an
@@ -231,8 +275,11 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			td.usage = MTLTextureUsageShaderRead;
 			id<MTLTexture> t = [dev newTextureWithDescriptor:td];
 			if (!t) {
-				VERBOSE("error: Metal image texture allocation failed for image %3u (view %u, %dx%d)",
+				char errBuf[192];
+				snprintf(errBuf, sizeof(errBuf), "image texture allocation failed for image %u (view %u, %dx%d)",
 					depthData.images.front().GetID(), (unsigned)i, image.cols, image.rows);
+				recordFailure(errBuf);
+				VERBOSE("error: Metal %s", errBuf);
 				return false;
 			}
 			[t replaceRegion:MTLRegionMake2D(0, 0, image.cols, image.rows) mipmapLevel:0
@@ -248,8 +295,11 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 		id<MTLBuffer> bRng    = [dev newBufferWithLength:sizeof(uint32_t)*area options:MTLResourceStorageModeShared];
 		id<MTLBuffer> bSel    = [dev newBufferWithLength:sizeof(uint32_t)*area options:MTLResourceStorageModeShared];
 		if (!bCams || !bPlanes || !bLow || !bCosts || !bRng || !bSel) {
-			VERBOSE("error: Metal buffer allocation failed for image %3u (%dx%d)",
+			char errBuf[160];
+			snprintf(errBuf, sizeof(errBuf), "buffer allocation failed for image %u (%dx%d)",
 				depthData.images.front().GetID(), W, Hh);
+			recordFailure(errBuf);
+			VERBOSE("error: Metal %s", errBuf);
 			return false;
 		}
 		memset(bRng.contents, 0, sizeof(uint32_t)*area);
@@ -279,8 +329,11 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			bLowResProcessed ? 1 : 0, W, Hh };
 		id<MTLBuffer> bPrm = [dev newBufferWithBytes:&mp length:sizeof(MtlParams) options:MTLResourceStorageModeShared];
 		if (!bPrm) {
-			VERBOSE("error: Metal params buffer allocation failed for image %3u",
+			char errBuf[128];
+			snprintf(errBuf, sizeof(errBuf), "params buffer allocation failed for image %u",
 				depthData.images.front().GetID());
+			recordFailure(errBuf);
+			VERBOSE("error: Metal %s", errBuf);
 			return false;
 		}
 
@@ -303,8 +356,11 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 					dtd.usage = MTLTextureUsageShaderRead;
 					dt = [dev newTextureWithDescriptor:dtd];
 					if (!dt) {
-						VERBOSE("error: Metal depth texture allocation failed for image %3u (view %u, %dx%d)",
+						char errBuf[192];
+						snprintf(errBuf, sizeof(errBuf), "depth texture allocation failed for image %u (view %u, %dx%d)",
 							depthData.images.front().GetID(), (unsigned)i, dmap.cols, dmap.rows);
+						recordFailure(errBuf);
+						VERBOSE("error: Metal %s", errBuf);
 						return false;
 					}
 					[dt replaceRegion:MTLRegionMake2D(0,0,dmap.cols,dmap.rows) mipmapLevel:0
@@ -340,8 +396,11 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 		// overlap anyway, so results are identical — only the CPU stalls are removed).
 		id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
 		if (!cb) {
-			VERBOSE("error: Metal command buffer creation failed for image %3u",
+			char errBuf[128];
+			snprintf(errBuf, sizeof(errBuf), "command buffer creation failed for image %u",
 				depthData.images.front().GetID());
+			recordFailure(errBuf);
+			VERBOSE("error: Metal %s", errBuf);
 			return false;
 		}
 		// InitializeScore (full grid)
@@ -380,10 +439,15 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 		[cb waitUntilCompleted];
 		if (cb.status != MTLCommandBufferStatusCompleted) {
 			const char* errDesc = cb.error ? cb.error.localizedDescription.UTF8String : "unknown Metal error";
-			VERBOSE("error: Metal PatchMatch command buffer failed for image %3u (status %ld): %s",
+			char errBuf[320];
+			snprintf(errBuf, sizeof(errBuf), "command buffer failed for image %u (status %ld): %s",
 				depthData.images.front().GetID(), (long)cb.status, errDesc);
+			recordFailure(errBuf);
+			VERBOSE("error: Metal PatchMatch %s", errBuf);
 			return false;
 		}
+		if (cb.GPUEndTime > cb.GPUStartTime)
+			gpuTimeMs += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
 
 		// readback: planes -> depth/normal, costs -> conf, sel -> views
 		DepthMap& outDepth = (scaleNumber > 0) ? lowResDepthMap : fullResDepthData.depthMap;
@@ -433,10 +497,19 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			fullResDepthData.ApplyIgnoreMask(mask);
 	}
 
-	DEBUG_EXTRA("Depth-map for image %3u estimated via Metal: %dx%d (%s)",
+	const double totalTimeSec = std::chrono::duration<double>(
+		std::chrono::steady_clock::now() - tEstimateStart).count();
+	{
+		std::lock_guard<std::mutex> lock(impl->statsMutex);
+		++impl->stats.nSucceeded;
+		impl->stats.fGpuTimeSec += gpuTimeMs * 1e-3;
+		impl->stats.fTotalTimeSec += totalTimeSec;
+	}
+
+	DEBUG_EXTRA("Depth-map for image %3u estimated via Metal: %dx%d (%s, GPU %.1fms)",
 		depthData.images.front().GetID(),
 		depthData.images.front().image.cols, depthData.images.front().image.rows,
-		TD_TIMER_GET_FMT().c_str());
+		TD_TIMER_GET_FMT().c_str(), gpuTimeMs);
 	return true;
 }
 

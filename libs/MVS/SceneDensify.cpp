@@ -1863,6 +1863,10 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 	ASSERT(data.events.IsEmpty());
 	data.events.AddEvent(new EVTProcessImage(0));
 	// start working threads
+	#ifdef _USE_METAL
+	if (data.depthMaps.pmMetal)
+		data.depthMaps.pmMetal->ResetStats();
+	#endif // _USE_METAL
 	data.progress = new Util::Progress("Estimated depth-maps", data.images.GetSize());
 	GET_LOGCONSOLE().Pause();
 	if (nMaxThreads > 1) {
@@ -1877,6 +1881,17 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 		DenseReconstructionEstimate((void*)&data);
 	}
 	GET_LOGCONSOLE().Play();
+	#ifdef _USE_METAL
+	if (data.depthMaps.pmMetal) {
+		const METAL::PatchMatch::Stats st = data.depthMaps.pmMetal->GetStats();
+		if (st.nSucceeded > 0)
+			VERBOSE("Metal photometric: %u depth-maps, GPU %.2fs, total %.2fs",
+				st.nSucceeded, st.fGpuTimeSec, st.fTotalTimeSec);
+		if (st.nFallbacks > 0)
+			VERBOSE("Metal photometric: %u/%u depth-maps fell back to CPU (first error: %s)",
+				st.nFallbacks, (unsigned)data.images.size(), st.strFirstError.c_str());
+	}
+	#endif // _USE_METAL
 	if (!data.events.IsEmpty())
 		return false;
 	data.progress.Release();
@@ -1904,6 +1919,10 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 			ASSERT(data.events.IsEmpty());
 			data.events.AddEvent(new EVTProcessImage(0));
 			// start working threads
+			#ifdef _USE_METAL
+			if (data.depthMaps.pmMetal)
+				data.depthMaps.pmMetal->ResetStats();
+			#endif // _USE_METAL
 			data.progress = new Util::Progress("Geometric-consistent estimated depth-maps", data.images.GetSize());
 			GET_LOGCONSOLE().Pause();
 			if (nMaxThreads > 1) {
@@ -1918,6 +1937,19 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 				DenseReconstructionEstimate((void*)&data);
 			}
 			GET_LOGCONSOLE().Play();
+			#ifdef _USE_METAL
+			if (data.depthMaps.pmMetal) {
+				const METAL::PatchMatch::Stats st = data.depthMaps.pmMetal->GetStats();
+				char passName[32];
+				snprintf(passName, sizeof(passName), "geometric %d", data.nEstimationGeometricIter + 1);
+				if (st.nSucceeded > 0)
+					VERBOSE("Metal %s: %u depth-maps, GPU %.2fs, total %.2fs",
+						passName, st.nSucceeded, st.fGpuTimeSec, st.fTotalTimeSec);
+				if (st.nFallbacks > 0)
+					VERBOSE("Metal %s: %u/%u depth-maps fell back to CPU (first error: %s)",
+						passName, st.nFallbacks, (unsigned)data.images.size(), st.strFirstError.c_str());
+			}
+			#endif // _USE_METAL
 			if (!data.events.IsEmpty())
 				return false;
 			data.progress.Release();

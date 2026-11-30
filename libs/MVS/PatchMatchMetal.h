@@ -16,6 +16,7 @@
 #ifdef _USE_METAL
 
 #include "SceneDensify.h"
+#include <string>
 
 namespace MVS {
 
@@ -34,6 +35,14 @@ public:
 		float fThresholdKeepCost = 0;
 	};
 
+	struct Stats {
+		unsigned    nSucceeded = 0;
+		unsigned    nFallbacks = 0;
+		double      fGpuTimeSec = 0.0;
+		double      fTotalTimeSec = 0.0;
+		std::string strFirstError;
+	};
+
 	PatchMatch();
 	~PatchMatch();
 
@@ -42,6 +51,9 @@ public:
 
 	void Init(bool bGeomConsistency);
 	void Release();
+
+	void ResetStats();
+	Stats GetStats() const;
 
 	bool EstimateDepthMap(DepthData&);
 
