@@ -281,6 +281,18 @@ static inline float AggregateMultiViewScores(thread const uint* viewWeights, thr
 }
 
 // ---------------- per-pixel processing ----------------
+constant int2 kPropDirs[8][11] = {
+    {int2(0,-1),int2(-1,-2),int2(1,-2),int2(-2,-3),int2(2,-3),int2(-3,-4),int2(3,-4),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
+    {int2(0,1),int2(-1,2),int2(1,2),int2(-2,3),int2(2,3),int2(-3,4),int2(3,4),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
+    {int2(-1,0),int2(-2,-1),int2(-2,1),int2(-3,-2),int2(-3,2),int2(-4,-3),int2(-4,3),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
+    {int2(1,0),int2(2,-1),int2(2,1),int2(3,-2),int2(3,2),int2(4,-3),int2(4,3),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
+    {int2(0,-3),int2(0,-5),int2(0,-7),int2(0,-9),int2(0,-11),int2(0,-13),int2(0,-15),int2(0,-17),int2(0,-19),int2(0,-21),int2(0,-23)},
+    {int2(0,3),int2(0,5),int2(0,7),int2(0,9),int2(0,11),int2(0,13),int2(0,15),int2(0,17),int2(0,19),int2(0,21),int2(0,23)},
+    {int2(-3,0),int2(-5,0),int2(-7,0),int2(-9,0),int2(-11,0),int2(-13,0),int2(-15,0),int2(-17,0),int2(-19,0),int2(-21,0),int2(-23,0)},
+    {int2(3,0),int2(5,0),int2(7,0),int2(9,0),int2(11,0),int2(13,0),int2(15,0),int2(17,0),int2(19,0),int2(21,0),int2(23,0)}
+};
+constant int kNumPropDirs[8] = {7,7,7,7,11,11,11,11};
+
 static inline void ProcessPixel(const array<texture2d<float>, MAX_VIEWS> images,
                                 const array<texture2d<float>, MAX_VIEWS> depthImages,
                                 constant Camera* cams,
@@ -294,17 +306,6 @@ static inline void ProcessPixel(const array<texture2d<float>, MAX_VIEWS> images,
     float lowDepth = prm.bLowResProcessed ? lowDepths[idx] : 0.0f;
     RefCache refCache; ComputeRefCache(images[0], float2(p), refCache);
 
-    const int2 dirs[8][11] = {
-        {int2(0,-1),int2(-1,-2),int2(1,-2),int2(-2,-3),int2(2,-3),int2(-3,-4),int2(3,-4),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
-        {int2(0,1),int2(-1,2),int2(1,2),int2(-2,3),int2(2,3),int2(-3,4),int2(3,4),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
-        {int2(-1,0),int2(-2,-1),int2(-2,1),int2(-3,-2),int2(-3,2),int2(-4,-3),int2(-4,3),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
-        {int2(1,0),int2(2,-1),int2(2,1),int2(3,-2),int2(3,2),int2(4,-3),int2(4,3),int2(0,0),int2(0,0),int2(0,0),int2(0,0)},
-        {int2(0,-3),int2(0,-5),int2(0,-7),int2(0,-9),int2(0,-11),int2(0,-13),int2(0,-15),int2(0,-17),int2(0,-19),int2(0,-21),int2(0,-23)},
-        {int2(0,3),int2(0,5),int2(0,7),int2(0,9),int2(0,11),int2(0,13),int2(0,15),int2(0,17),int2(0,19),int2(0,21),int2(0,23)},
-        {int2(-3,0),int2(-5,0),int2(-7,0),int2(-9,0),int2(-11,0),int2(-13,0),int2(-15,0),int2(-17,0),int2(-19,0),int2(-21,0),int2(-23,0)},
-        {int2(3,0),int2(5,0),int2(7,0),int2(9,0),int2(11,0),int2(13,0),int2(15,0),int2(17,0),int2(19,0),int2(21,0),int2(23,0)}
-    };
-    const int numDirs[8] = {7,7,7,7,11,11,11,11};
     const int neighborPositions[4] = { idx-width, idx+width, idx-1, idx+1 };
     bool valid[8] = {false,false,false,false,false,false,false,false};
     int positions[8];
@@ -313,8 +314,8 @@ static inline void ProcessPixel(const array<texture2d<float>, MAX_VIEWS> images,
 
     for (int posId = 0; posId < 8; ++posId) {
         int2 bestNx = int2(0,0); float bestConf = FLT_MAX;
-        for (int dirId = 0; dirId < numDirs[posId]; ++dirId) {
-            const int2 np = int2(p.x+dirs[posId][dirId].x, p.y+dirs[posId][dirId].y);
+        for (int dirId = 0; dirId < kNumPropDirs[posId]; ++dirId) {
+            const int2 np = int2(p.x+kPropDirs[posId][dirId].x, p.y+kPropDirs[posId][dirId].y);
             if (!(np.x>=0 && np.y>=0 && np.x<width && np.y<height)) continue;
             const float nconf = costs[np.y*width+np.x];
             if (bestConf > nconf) { bestConf = nconf; bestNx = np; }
@@ -461,9 +462,8 @@ kernel void BlackPixelProcess(array<texture2d<float>, MAX_VIEWS> images [[textur
                               device uint* selectedViews [[buffer(5)]],
                               constant Params& prm [[buffer(6)]],
                               constant int& iter [[buffer(7)]],
-                              uint2 gid [[thread_position_in_grid]],
-                              uint2 lid [[thread_position_in_threadgroup]]) {
-    int2 p = int2(gid.x, gid.y*2 + ((lid.x % 2 == 0) ? 0 : 1));
+                              uint2 gid [[thread_position_in_grid]]) {
+    int2 p = int2(gid.x, gid.y*2 + ((gid.x & 1u) == 0u ? 0 : 1));
     ProcessPixel(images, depthImages, cams, planes, lowDepths, costs, rngStates, selectedViews, p, iter, prm);
 }
 
@@ -477,9 +477,8 @@ kernel void RedPixelProcess(array<texture2d<float>, MAX_VIEWS> images [[texture(
                             device uint* selectedViews [[buffer(5)]],
                             constant Params& prm [[buffer(6)]],
                             constant int& iter [[buffer(7)]],
-                            uint2 gid [[thread_position_in_grid]],
-                            uint2 lid [[thread_position_in_threadgroup]]) {
-    int2 p = int2(gid.x, gid.y*2 + ((lid.x % 2 == 0) ? 1 : 0));
+                            uint2 gid [[thread_position_in_grid]]) {
+    int2 p = int2(gid.x, gid.y*2 + ((gid.x & 1u) == 0u ? 1 : 0));
     ProcessPixel(images, depthImages, cams, planes, lowDepths, costs, rngStates, selectedViews, p, iter, prm);
 }
 

@@ -50,19 +50,38 @@ static id<MTLComputePipelineState> MakePipe(id<MTLDevice> dev, id<MTLLibrary> li
 	return [dev newComputePipelineStateWithFunction:fn error:&e];
 }
 
+static MTLSize MakeThreadgroup(id<MTLComputePipelineState> ps) {
+	const NSUInteger maxThreads = ps.maxTotalThreadsPerThreadgroup;
+	const NSUInteger simdWidth = ps.threadExecutionWidth ? ps.threadExecutionWidth : (NSUInteger)32;
+	const NSUInteger w = MIN((NSUInteger)32, MIN(simdWidth, maxThreads));
+	const NSUInteger h = MAX((NSUInteger)1, MIN((NSUInteger)8, maxThreads / MAX((NSUInteger)1, w)));
+	return MTLSizeMake(w, h, 1);
+}
+
 PatchMatch::PatchMatch()
 {
 	impl = new Impl();
 	@autoreleasepool {
 		impl->device = MTLCreateSystemDefaultDevice();
-		if (!impl->device)
+		if (!impl->device) {
+			VERBOSE("warning: no Metal device available; falling back to CPU");
 			return;
+		}
 		impl->queue = [impl->device newCommandQueue];
+		if (!impl->queue) {
+			VERBOSE("error: failed to create Metal command queue for %s; falling back to CPU",
+				impl->device.name.UTF8String);
+			return;
+		}
 		NSError* err = nil;
 		NSString* src = [NSString stringWithUTF8String:kPatchMatchMSL];
 		id<MTLLibrary> lib = [impl->device newLibraryWithSource:src options:[MTLCompileOptions new] error:&err];
-		if (!lib)
+		if (!lib) {
+			VERBOSE("error: Metal PatchMatch shader compilation failed on %s: %s",
+				impl->device.name.UTF8String,
+				err ? err.localizedDescription.UTF8String : "unknown error");
 			return;
+		}
 		MTLFunctionConstantValues* fcN = [MTLFunctionConstantValues new];
 		bool gf = false; [fcN setConstantValue:&gf type:MTLDataTypeBool atIndex:0];
 		MTLFunctionConstantValues* fcG = [MTLFunctionConstantValues new];
@@ -78,10 +97,22 @@ PatchMatch::PatchMatch()
 		MTLTextureDescriptor* ddesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:1 height:1 mipmapped:NO];
 		ddesc.usage = MTLTextureUsageShaderRead;
 		impl->dummyDepth = [impl->device newTextureWithDescriptor:ddesc];
+		if (!impl->dummyDepth) {
+			VERBOSE("error: Metal dummy depth texture allocation failed; falling back to CPU");
+			return;
+		}
 		const float zero = 0.f;
 		[impl->dummyDepth replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:sizeof(float)];
 		impl->valid = impl->psInit && impl->psBlack && impl->psRed && impl->psFilter
 			&& impl->psInitG && impl->psBlackG && impl->psRedG;
+		if (!impl->valid) {
+			VERBOSE("error: Metal PatchMatch compute pipeline creation failed on %s; falling back to CPU",
+				impl->device.name.UTF8String);
+			return;
+		}
+		VERBOSE("Metal device initialized: %s (max threads/group: %lu)",
+			impl->device.name.UTF8String,
+			(unsigned long)impl->psBlack.maxTotalThreadsPerThreadgroup);
 	}
 }
 
@@ -138,7 +169,6 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 	const unsigned totalScaleNumber(geom ? 0u : OPTDENSE::nSubResolutionLevels);
 	DepthMap lowResDepthMap;
 	NormalMap lowResNormalMap;
-	ViewsMap lowResViewsMap;
 	// the shader's texture arrays hold METAL_MAX_VIEWS entries (reference + neighbors);
 	// clamp so a user-configured OPTDENSE::nMaxViews beyond the cap cannot overflow the
 	// texture bindings or index past the shader arrays (CUDA guards the same cap with an
@@ -151,15 +181,6 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 	const float fDepthMax = depthData.dMax;
 	const int maxPixelViews(MINF(nNumViews, 4));
 
-	auto resetOnFailure = [&]() {
-		if (!geom) {
-			fullResDepthData.depthMap.release();
-			fullResDepthData.normalMap.release();
-			fullResDepthData.confMap.release();
-			fullResDepthData.viewsMap.release();
-		}
-	};
-
 	for (unsigned scaleNumber = totalScaleNumber + 1; scaleNumber-- > 0; ) {
 		// per-scale pool: drains this scale's textures/buffers/command buffer before
 		// the next scale allocates, instead of holding every scale's Metal objects
@@ -169,24 +190,18 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 		DepthData currentDepthData(DepthMapsData::ScaleDepthData(fullResDepthData, scale));
 		DepthData& dd(scaleNumber == 0 ? fullResDepthData : currentDepthData);
 		const Image8U::Size size(dd.images.front().image.size());
+		// Keep fullResDepthData completely untouched until scale 0 succeeds on the GPU,
+		// so a CPU fallback always sees the original input depth/normal maps intact.
 		bool bLowResProcessed = false;
+		DepthMap resizedLowResDepth;
+		NormalMap resizedLowResNormal;
 		if (scaleNumber != totalScaleNumber) {
 			bLowResProcessed = true;
-			cv::resize(lowResDepthMap, dd.depthMap, size, 0, 0, cv::INTER_NEAREST);
-			cv::resize(lowResNormalMap, dd.normalMap, size, 0, 0, cv::INTER_NEAREST);
-			cv::resize(lowResViewsMap, dd.viewsMap, size, 0, 0, cv::INTER_NEAREST);
-		} else {
-			if (totalScaleNumber > 0) {
-				fullResDepthData.depthMap.release();
-				fullResDepthData.normalMap.release();
-				fullResDepthData.confMap.release();
-				fullResDepthData.viewsMap.release();
-			}
-			if (dd.viewsMap.empty())
-				dd.viewsMap.create(size);
+			cv::resize(lowResDepthMap, resizedLowResDepth, size, 0, 0, cv::INTER_NEAREST);
+			cv::resize(lowResNormalMap, resizedLowResNormal, size, 0, 0, cv::INTER_NEAREST);
 		}
-		if (scaleNumber == 0 && dd.confMap.empty())
-			dd.confMap.create(size);
+		const DepthMap& seedDepthMap = bLowResProcessed ? resizedLowResDepth : dd.depthMap;
+		const NormalMap& seedNormalMap = bLowResProcessed ? resizedLowResNormal : dd.normalMap;
 
 		float fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep;
 		if (totalScaleNumber) {
@@ -218,7 +233,6 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			if (!t) {
 				VERBOSE("error: Metal image texture allocation failed for image %3u (view %u, %dx%d)",
 					depthData.images.front().GetID(), (unsigned)i, image.cols, image.rows);
-				resetOnFailure();
 				return false;
 			}
 			[t replaceRegion:MTLRegionMake2D(0, 0, image.cols, image.rows) mipmapLevel:0
@@ -236,7 +250,6 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 		if (!bCams || !bPlanes || !bLow || !bCosts || !bRng || !bSel) {
 			VERBOSE("error: Metal buffer allocation failed for image %3u (%dx%d)",
 				depthData.images.front().GetID(), W, Hh);
-			resetOnFailure();
 			return false;
 		}
 		memset(bRng.contents, 0, sizeof(uint32_t)*area);
@@ -244,21 +257,21 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 
 		// seed planes (normal.xyz, depth) from the (possibly empty) maps
 		simd_float4* planes = (simd_float4*)bPlanes.contents;
-		const bool haveDepth = !dd.depthMap.empty();
-		const bool haveNormal = !dd.normalMap.empty();
+		const bool haveDepth = !seedDepthMap.empty();
+		const bool haveNormal = !seedNormalMap.empty();
 		for (int r = 0; r < Hh; ++r)
 			for (int c = 0; c < W; ++c) {
 				const int idx = r*W + c;
 				simd_float4 pl = simd_make_float4(0,0,0,0);
-				if (haveNormal) { const Normal& n = dd.normalMap(r,c); pl.x=n.x; pl.y=n.y; pl.z=n.z; }
-				if (haveDepth) pl.w = dd.depthMap(r,c);
+				if (haveNormal) { const Normal& n = seedNormalMap(r,c); pl.x=n.x; pl.y=n.y; pl.z=n.z; }
+				if (haveDepth) pl.w = seedDepthMap(r,c);
 				planes[idx] = pl;
 			}
 		if (bLowResProcessed && haveDepth) {
 			float* low = (float*)bLow.contents;
 			for (int r = 0; r < Hh; ++r)
 				for (int c = 0; c < W; ++c)
-					low[r*W+c] = dd.depthMap(r,c);
+					low[r*W+c] = seedDepthMap(r,c);
 		}
 
 		MtlParams mp{ fDepthMin, fDepthMax, fThresholdKeepCost,
@@ -268,7 +281,6 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 		if (!bPrm) {
 			VERBOSE("error: Metal params buffer allocation failed for image %3u",
 				depthData.images.front().GetID());
-			resetOnFailure();
 			return false;
 		}
 
@@ -293,7 +305,6 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 					if (!dt) {
 						VERBOSE("error: Metal depth texture allocation failed for image %3u (view %u, %dx%d)",
 							depthData.images.front().GetID(), (unsigned)i, dmap.cols, dmap.rows);
-						resetOnFailure();
 						return false;
 					}
 					[dt replaceRegion:MTLRegionMake2D(0,0,dmap.cols,dmap.rows) mipmapLevel:0
@@ -314,10 +325,13 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			[enc setBuffer:bSel offset:0 atIndex:5];
 			[enc setBuffer:bPrm offset:0 atIndex:6];
 		};
-		const MTLSize tg = MTLSizeMake(32, 8, 1);
 		id<MTLComputePipelineState> psI = geom ? impl->psInitG : impl->psInit;
 		id<MTLComputePipelineState> psB = geom ? impl->psBlackG : impl->psBlack;
 		id<MTLComputePipelineState> psR = geom ? impl->psRedG : impl->psRed;
+		const MTLSize tgI = MakeThreadgroup(psI);
+		const MTLSize tgB = MakeThreadgroup(psB);
+		const MTLSize tgR = MakeThreadgroup(psR);
+		const MTLSize tgF = MakeThreadgroup(impl->psFilter);
 
 		// one command buffer per scale: each pass gets its own encoder so Metal's
 		// automatic hazard tracking serializes the read-after-write dependencies on
@@ -328,7 +342,6 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 		if (!cb) {
 			VERBOSE("error: Metal command buffer creation failed for image %3u",
 				depthData.images.front().GetID());
-			resetOnFailure();
 			return false;
 		}
 		// InitializeScore (full grid)
@@ -336,7 +349,7 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 			[enc setComputePipelineState:psI];
 			bindCommon(enc);
-			[enc dispatchThreads:MTLSizeMake(W, Hh, 1) threadsPerThreadgroup:tg];
+			[enc dispatchThreads:MTLSizeMake(W, Hh, 1) threadsPerThreadgroup:tgI];
 			[enc endEncoding];
 		}
 		// checkerboard iterations
@@ -348,7 +361,7 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 				// setBytes copies the value into the command buffer at encode time,
 				// so each pass captures its own iter without a per-iter MTLBuffer
 				[enc setBytes:&iter length:sizeof(int) atIndex:7];
-				[enc dispatchThreads:MTLSizeMake(W, (Hh+1)/2, 1) threadsPerThreadgroup:tg];
+				[enc dispatchThreads:MTLSizeMake(W, (Hh+1)/2, 1) threadsPerThreadgroup:(pass==0 ? tgB : tgR)];
 				[enc endEncoding];
 			}
 		}
@@ -360,7 +373,7 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			[enc setBuffer:bCosts offset:0 atIndex:3];
 			[enc setBuffer:bSel offset:0 atIndex:5];
 			[enc setBuffer:bPrm offset:0 atIndex:6];
-			[enc dispatchThreads:MTLSizeMake(W, Hh, 1) threadsPerThreadgroup:tg];
+			[enc dispatchThreads:MTLSizeMake(W, Hh, 1) threadsPerThreadgroup:tgF];
 			[enc endEncoding];
 		}
 		[cb commit];
@@ -369,15 +382,18 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 			const char* errDesc = cb.error ? cb.error.localizedDescription.UTF8String : "unknown Metal error";
 			VERBOSE("error: Metal PatchMatch command buffer failed for image %3u (status %ld): %s",
 				depthData.images.front().GetID(), (long)cb.status, errDesc);
-			resetOnFailure();
 			return false;
 		}
 
 		// readback: planes -> depth/normal, costs -> conf, sel -> views
-		if (dd.depthMap.empty())
-			dd.depthMap.create(size);
-		if (dd.normalMap.empty())
-			dd.normalMap.create(size);
+		DepthMap& outDepth = (scaleNumber > 0) ? lowResDepthMap : fullResDepthData.depthMap;
+		NormalMap& outNormal = (scaleNumber > 0) ? lowResNormalMap : fullResDepthData.normalMap;
+		outDepth.create(size);
+		outNormal.create(size);
+		if (scaleNumber == 0) {
+			fullResDepthData.confMap.create(size);
+			fullResDepthData.viewsMap.create(size);
+		}
 		const float* costs = (const float*)bCosts.contents;
 		const uint32_t* sel = (const uint32_t*)bSel.contents;
 		for (int r = 0; r < Hh; ++r)
@@ -385,13 +401,13 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 				const int idx = r*W + c;
 				const simd_float4 pl = planes[idx];
 				const Depth depth = pl.w;
-				dd.depthMap(r,c) = depth;
-				dd.normalMap(r,c) = Normal(pl.x, pl.y, pl.z);
+				outDepth(r,c) = depth;
+				outNormal(r,c) = Normal(pl.x, pl.y, pl.z);
 				if (scaleNumber == 0) {
-					float& conf = dd.confMap(r,c);
+					float& conf = fullResDepthData.confMap(r,c);
 					conf = costs[idx];
 					conf = conf >= 1.f ? 0.f : 1.f - conf;
-					ViewsID& views = dd.viewsMap(r,c);
+					ViewsID& views = fullResDepthData.viewsMap(r,c);
 					if (depth > 0) {
 						const uint32_t bitviews = sel[idx];
 						int j = 0;
@@ -406,13 +422,15 @@ bool PatchMatch::EstimateDepthMap(DepthData& depthData)
 					}
 				}
 			}
-
-		if (scaleNumber > 0) {
-			lowResDepthMap = dd.depthMap;
-			lowResNormalMap = dd.normalMap;
-			lowResViewsMap = dd.viewsMap;
-		}
 		} // @autoreleasepool (per scale)
+	}
+
+	// apply ignore mask (mirrors PatchMatchCUDA and CPU SceneDensify)
+	if (OPTDENSE::nIgnoreMaskLabel >= 0) {
+		const DepthData::ViewData& view = fullResDepthData.images.front();
+		BitMatrix mask;
+		if (DepthEstimator::ImportIgnoreMask(*view.pImageData, fullResDepthData.depthMap.size(), (uint16_t)OPTDENSE::nIgnoreMaskLabel, mask))
+			fullResDepthData.ApplyIgnoreMask(mask);
 	}
 
 	DEBUG_EXTRA("Depth-map for image %3u estimated via Metal: %dx%d (%s)",
